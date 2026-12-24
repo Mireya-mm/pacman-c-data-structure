@@ -1,0 +1,5 @@
+pacman.exe
+*.o
+*.obj
+*.exe
+run_output.txt
