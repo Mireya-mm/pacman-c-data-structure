@@ -3,3 +3,5 @@ pacman.exe
 *.obj
 *.exe
 run_output.txt
+
+*.miora
