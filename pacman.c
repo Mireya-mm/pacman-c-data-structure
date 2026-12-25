@@ -538,6 +538,8 @@ typedef struct _CONSOLE_FONT_INFOEX {
 
 static int game_started = 0;  // 玩家按下第一个方向键前，幽灵暂不移动，便于演示
 static int demo_mode = 0;     // --demo 参数：自动漫游演示，手动按键可随时接管
+static DWORD g_old_input_mode = 0;
+static int g_input_mode_saved = 0;
 
 static void ui_gotoxy(HANDLE h, int x, int y) {
     COORD pos;
@@ -570,14 +572,23 @@ void setup_console() {
             }
         }
     }
-    system("mode con cols=80 lines=25");
-
-    // 关闭行输入与回显，保证 _kbhit()/_getch() 能即时收到单键，无需回车
-    DWORD mode = 0;
-    if (GetConsoleMode(hIn, &mode)) {
-        mode &= ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
-        SetConsoleMode(hIn, mode);
+    // 直接用控制台 API 固定为标准 80x25 窗口，避免 system("mode con") 启动
+    // 子进程干扰输入模式（子进程可能把按键重新交还给父命令行并显示字母）
+    SMALL_RECT tiny = {0, 0, 1, 1};
+    COORD buf = {80, 25};
+    SMALL_RECT win = {0, 0, 79, 24};
+    if (!SetConsoleWindowInfo(hOut, TRUE, &tiny) ||
+        !SetConsoleScreenBufferSize(hOut, buf) ||
+        !SetConsoleWindowInfo(hOut, TRUE, &win)) {
+        system("mode con cols=80 lines=25");
     }
+
+    // 保存并关闭行输入与回显，同时清空之前残留的按键
+    if (GetConsoleMode(hIn, &g_old_input_mode)) {
+        g_input_mode_saved = 1;
+        SetConsoleMode(hIn, g_old_input_mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT));
+    }
+    FlushConsoleInputBuffer(hIn);
 
     CONSOLE_CURSOR_INFO cursorInfo;
     cursorInfo.dwSize = 1;
@@ -587,9 +598,56 @@ void setup_console() {
     HWND hwnd = GetConsoleWindow();
     if (hwnd) {
         ShowWindow(hwnd, SW_RESTORE);   // 若窗口被最小化，先还原到桌面
+        // 前台锁下 AttachThreadInput 可提高 SetForegroundWindow 成功率
+        DWORD fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), NULL);
+        DWORD my_tid = GetCurrentThreadId();
+        int attached = (fg_tid != 0 && fg_tid != my_tid) ? AttachThreadInput(my_tid, fg_tid, TRUE) : 0;
+        SetForegroundWindow(hwnd);
         BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);      // 尽量置前，让 WASD 输入直达游戏
+        if (attached) AttachThreadInput(my_tid, fg_tid, FALSE);
     }
+}
+
+// 退出前恢复控制台原有输入模式，保证之后命令行打字仍然正常回显
+static void restore_console(void) {
+    if (g_input_mode_saved) {
+        HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+        FlushConsoleInputBuffer(hIn);   // 丢弃残留按键，避免退出后冒到命令行
+        SetConsoleMode(hIn, g_old_input_mode);
+    }
+    CONSOLE_CURSOR_INFO cursorInfo = {1, TRUE};
+    SetConsoleCursorInfo(GetStdHandle(STD_OUTPUT_HANDLE), &cursorInfo);
+    SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE),
+                            FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+}
+
+/**
+ * 从控制台原始输入记录（KEY_EVENT）中读取按键。
+ * ReadConsoleInput 直接消费键盘事件，不经过 ReadFile 行输入缓冲，
+ * 因此无论控制台回显开关状态如何，按键都不会显示在下方命令行上。
+ */
+static int poll_key_event(int* vk, int* ch) {
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD count = 0;
+    if (!GetNumberOfConsoleInputEvents(hIn, &count) || count == 0) return 0;
+
+    INPUT_RECORD recs[64];
+    DWORD want = count > 64 ? 64 : count;
+    DWORD read = 0;
+    if (!ReadConsoleInput(hIn, recs, want, &read)) return 0;
+
+    int found = 0;
+    for (DWORD i = 0; i < read; i++) {
+        if (recs[i].EventType == KEY_EVENT && recs[i].Event.KeyEvent.bKeyDown) {
+            *vk = (int)recs[i].Event.KeyEvent.wVirtualKeyCode;
+            *ch = (int)recs[i].Event.KeyEvent.uChar.AsciiChar;
+            found = 1;
+        }
+    }
+    // 清掉可能残留的按键事件，防止退出游戏后字符出现在父命令行
+    if (GetNumberOfConsoleInputEvents(hIn, &count) && count > 0)
+        FlushConsoleInputBuffer(hIn);
+    return found;
 }
 
 /**
@@ -709,35 +767,30 @@ void binarytree_ui(BinaryTreeNode* root) {
     printf("%d\n", BinaryTree_leaf_count(root));
 }
 
-// 读取玩家输入：_kbhit()/GetAsyncKeyState 双保险，支持 WASD 与方向键，按住可连续移动
+// 读取玩家输入：原始键盘事件 + GetAsyncKeyState 持续按住检测，支持 WASD 与方向键
+// 不读取字符流，因此按键绝不会回显到命令行
 // 返回：0=无输入，1=有移动输入，-1=退出，2=重开
 static int read_input(Pacman* p, int* dr, int* dc) {
     *dr = 0; *dc = 0;
     int cmd = 0;
+    int vk = 0, ch = 0;
 
-    while (_kbhit()) {
-        int key = _getch();
-        if (key == 0 || key == 224) {           // 方向键扩展码
-            int ext = _getch();
-            switch (ext) {
-                case 72: *dr = -1; p->dir = 2; break;  // 上
-                case 80: *dr =  1; p->dir = 3; break;  // 下
-                case 75: *dc = -1; p->dir = 1; break;  // 左
-                case 77: *dc =  1; p->dir = 0; break;  // 右
-                default: break;
-            }
-        } else if (key == 'q' || key == 'Q') {
-            cmd = -1;
-        } else if (key == 'r' || key == 'R') {
-            cmd = 2;
-        } else {
-            switch (key) {
-                case 'w': case 'W': *dr = -1; p->dir = 2; break;
-                case 's': case 'S': *dr =  1; p->dir = 3; break;
-                case 'a': case 'A': *dc = -1; p->dir = 1; break;
-                case 'd': case 'D': *dc =  1; p->dir = 0; break;
-                default: break;
-            }
+    if (poll_key_event(&vk, &ch)) {
+        switch (vk) {
+            case VK_UP:    *dr = -1; p->dir = 2; break;
+            case VK_DOWN:  *dr =  1; p->dir = 3; break;
+            case VK_LEFT:  *dc = -1; p->dir = 1; break;
+            case VK_RIGHT: *dc =  1; p->dir = 0; break;
+            case 'W':      *dr = -1; p->dir = 2; break;
+            case 'S':      *dr =  1; p->dir = 3; break;
+            case 'A':      *dc = -1; p->dir = 1; break;
+            case 'D':      *dc =  1; p->dir = 0; break;
+            case 'Q':      cmd = -1; break;
+            case 'R':      cmd = 2;  break;
+            default:
+                if (ch == 'q' || ch == 'Q') cmd = -1;
+                else if (ch == 'r' || ch == 'R') cmd = 2;
+                break;
         }
     }
 
@@ -754,6 +807,18 @@ static int read_input(Pacman* p, int* dr, int* dc) {
     }
     if (cmd != 0) return cmd;
     return (*dr != 0 || *dc != 0) ? 1 : 0;
+}
+
+// 游戏结束画面等待 R/Q：同样走原始键盘事件，不回显
+static char wait_restart_key(void) {
+    for (;;) {
+        int vk = 0, ch = 0;
+        if (poll_key_event(&vk, &ch)) {
+            if (vk == 'R' || ch == 'r' || ch == 'R') return 'R';
+            if (vk == 'Q' || ch == 'q' || ch == 'Q') return 'Q';
+        }
+        Sleep(30);
+    }
 }
 
 // ================== 主函数 ==================
@@ -883,14 +948,11 @@ int main(int argc, char* argv[]) {
 
         SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), C_GREEN);
         printf("\nPress [R] to play again, [Q] to quit: ");
-        while (_kbhit()) _getch();
-        restart_choice = (char)_getch();
+        restart_choice = wait_restart_key();
         LinkedList_free(&map.dots);
     }
 
     BinaryTree_free(skillroot);
-    CONSOLE_CURSOR_INFO cursorInfo = {1, TRUE};
-    SetConsoleCursorInfo(GetStdHandle(STD_OUTPUT_HANDLE), &cursorInfo);
-    SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
+    restore_console();
     return 0;
 }

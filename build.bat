@@ -23,6 +23,5 @@ if errorlevel 1 (
     exit /b 1
 )
 echo Build succeeded: pacman.exe
-pacman.exe
-echo.
-pause
+start "Pacman" "%~dp0pacman.exe" %*
+exit /b 0

@@ -30,12 +30,12 @@ if errorlevel 1 (
 )
 
 :run
-echo.
-echo  Controls : W/A/S/D or Arrow keys to move  (hold key to move continuously)
-echo             R = Restart   Q = Quit
-echo  Auto demo: pass --demo as argument to pacman.exe
-echo  NOTE: click inside the game window first so keyboard input reaches it.
-echo.
-pacman.exe %*
-echo.
-pause
+rem Launch the game in its own console window so keys never echo to the parent shell
+start "Pacman" "%~dp0pacman.exe" %*
+if errorlevel 1 (
+    echo [WARN] Failed to open a separate window, running in current console...
+    pacman.exe %*
+    echo.
+    pause
+)
+exit /b 0
