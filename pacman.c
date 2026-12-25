@@ -5,6 +5,7 @@
 #include <time.h>
 #include <windows.h>
 #include <conio.h>
+#include <ctype.h>
 
 // ================== 常量与类型定义区 ==================
 #define MAP_ROWS 21
@@ -515,6 +516,7 @@ void ghost_move(Map* map, Ghost* ghost, Pacman* pacman) {
 }
 
 // ================== UI层 ==================
+// 全部采用纯 ASCII 字符 + Windows 控制台颜色属性绘制，兼容任意代码页，绝不乱码
 // 旧版MinGW头文件缺少 CONSOLE_FONT_INFOEX，此处手动定义
 typedef struct _CONSOLE_FONT_INFOEX {
     ULONG cbSize;
@@ -525,17 +527,17 @@ typedef struct _CONSOLE_FONT_INFOEX {
     WCHAR FaceName[LF_FACESIZE];
 } CONSOLE_FONT_INFOEX, *PCONSOLE_FONT_INFOEX;
 
-// 每个地图格在控制台中占 4 列 × 2 行，用来绘制更精致的豆子、吃豆人与幽灵
-#define CELL_W 4
-#define CELL_H 2
-#define PANEL_X (MAP_COLS * CELL_W + 5)  // 右侧面板起始列
+#define C_WHITE   (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
+#define C_GRAY    (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE)
+#define C_YELLOW  (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY)
+#define C_CYAN    (FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
+#define C_WALL    (BACKGROUND_BLUE | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
+#define C_GREEN   (FOREGROUND_GREEN | FOREGROUND_INTENSITY)
+#define C_RED     (FOREGROUND_RED | FOREGROUND_INTENSITY)
+#define C_MAGENTA (FOREGROUND_RED | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
 
-#define C_WHITE  (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
-#define C_GRAY   (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE)
-#define C_YELLOW (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY)
-#define C_CYAN   (FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
-#define C_WALL   (BACKGROUND_BLUE | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
-#define C_GREEN  (FOREGROUND_GREEN | FOREGROUND_INTENSITY)
+static int game_started = 0;  // 玩家按下第一个方向键前，幽灵暂不移动，便于演示
+static int demo_mode = 0;     // --demo 参数：自动漫游演示，手动按键可随时接管
 
 static void ui_gotoxy(HANDLE h, int x, int y) {
     COORD pos;
@@ -546,103 +548,90 @@ static void ui_gotoxy(HANDLE h, int x, int y) {
 
 // Windows控制台设置函数
 void setup_console() {
-    HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE hIn  = GetStdHandle(STD_INPUT_HANDLE);
 
-    SetConsoleOutputCP(CP_UTF8);       // 支持 Unicode 图形字符
-    system("mode con cols=124 lines=50");
+    // 设置较小字体并固定为标准 80x25 窗口，保证 2 行状态 + 21 行地图完整显示不滚动
+    typedef BOOL (WINAPI *GetCurrentConsoleFontEx_t)(HANDLE, BOOL, PCONSOLE_FONT_INFOEX);
+    typedef BOOL (WINAPI *SetCurrentConsoleFontEx_t)(HANDLE, BOOL, PCONSOLE_FONT_INFOEX);
+    HMODULE hKernel32 = GetModuleHandleA("kernel32.dll");
+    if (hKernel32) {
+        GetCurrentConsoleFontEx_t pGet =
+            (GetCurrentConsoleFontEx_t)GetProcAddress(hKernel32, "GetCurrentConsoleFontEx");
+        SetCurrentConsoleFontEx_t pSet =
+            (SetCurrentConsoleFontEx_t)GetProcAddress(hKernel32, "SetCurrentConsoleFontEx");
+        if (pGet && pSet) {
+            CONSOLE_FONT_INFOEX fi;
+            fi.cbSize = sizeof(fi);
+            if (pGet(hOut, FALSE, &fi)) {
+                wcscpy(fi.FaceName, L"Consolas");
+                fi.dwFontSize.Y = 14;
+                pSet(hOut, FALSE, &fi);
+            }
+        }
+    }
+    system("mode con cols=80 lines=25");
+
+    // 关闭行输入与回显，保证 _kbhit()/_getch() 能即时收到单键，无需回车
+    DWORD mode = 0;
+    if (GetConsoleMode(hIn, &mode)) {
+        mode &= ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+        SetConsoleMode(hIn, mode);
+    }
 
     CONSOLE_CURSOR_INFO cursorInfo;
     cursorInfo.dwSize = 1;
     cursorInfo.bVisible = FALSE;       // 隐藏闪烁光标
-    SetConsoleCursorInfo(hConsole, &cursorInfo);
+    SetConsoleCursorInfo(hOut, &cursorInfo);
 
-    // 旧版MinGW链接库中缺少这两个API，通过GetProcAddress动态加载
-    typedef BOOL (WINAPI *GetCurrentConsoleFontEx_t)(HANDLE, BOOL, PCONSOLE_FONT_INFOEX);
-    typedef BOOL (WINAPI *SetCurrentConsoleFontEx_t)(HANDLE, BOOL, PCONSOLE_FONT_INFOEX);
-    HMODULE hKernel32 = GetModuleHandleA("kernel32.dll");
-    if (!hKernel32) return;
-    GetCurrentConsoleFontEx_t pGetCurrent =
-        (GetCurrentConsoleFontEx_t)GetProcAddress(hKernel32, "GetCurrentConsoleFontEx");
-    SetCurrentConsoleFontEx_t pSetCurrent =
-        (SetCurrentConsoleFontEx_t)GetProcAddress(hKernel32, "SetCurrentConsoleFontEx");
-    if (!pGetCurrent || !pSetCurrent) return;
-
-    CONSOLE_FONT_INFOEX fontInfo;
-    fontInfo.cbSize = sizeof(fontInfo);
-    pGetCurrent(hConsole, FALSE, &fontInfo);
-    wcscpy(fontInfo.FaceName, L"Consolas");
-    fontInfo.dwFontSize.Y = 16;
-    pSetCurrent(hConsole, FALSE, &fontInfo);
+    HWND hwnd = GetConsoleWindow();
+    if (hwnd) {
+        ShowWindow(hwnd, SW_RESTORE);   // 若窗口被最小化，先还原到桌面
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);      // 尽量置前，让 WASD 输入直达游戏
+    }
 }
 
 /**
- * 绘制地图 + 顶部状态栏 + 食物/吃豆人/幽灵精灵。
- * ghost_id[r][c] 记录该格幽灵编号（-1 表示无幽灵），用于给不同幽灵上不同颜色。
+ * 绘制地图：每个地图格占 2 列。
+ * 蓝色实心墙用「蓝底 + 空格」实现，吃豆人为亮黄色 C，
+ * 四只幽灵为黄/红/青/品红 G，豆子为白色小圆点。
  */
-void map_draw(Map* map, Pacman* pacman, int ghost_id[MAP_ROWS][MAP_COLS]) {
-    HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
-    const WORD ghost_colors[GHOST_COUNT] = {
-        C_YELLOW,                                   // 黄色幽灵
-        FOREGROUND_RED | FOREGROUND_INTENSITY,      // 红色幽灵
-        C_CYAN,                                     // 青色幽灵
-        FOREGROUND_RED | FOREGROUND_BLUE | FOREGROUND_INTENSITY // 粉色幽灵
-    };
-    // 4×2 像素风吃豆人：黄色圆形身体 + 三角形缺口（按移动方向开口）
-    const char* pacman_sprite[4][CELL_H] = {
-        {" ▄██", " ▀  "},  // 朝右
-        {"██▄ ", "  ▀ "},  // 朝左
-        {" ▄▄ ", " ▀  "},  // 朝上
-        {" ▄▄ ", "  ▀ "}   // 朝下
-    };
-
-    // 顶部状态栏（与样例一致：You / Score / Lives / Dots left）
-    ui_gotoxy(hConsole, 0, 0);
-    SetConsoleTextAttribute(hConsole, C_YELLOW);
-    printf("You");
-    SetConsoleTextAttribute(hConsole, C_WHITE);
-    printf("     Score: %-4d     Lives: %d     Dots left: %d",
-           pacman->score, pacman->lives, map->dots.count);
-    SetConsoleTextAttribute(hConsole, C_CYAN);
-    printf("     [WASD Move]");
+void map_draw(Map* map) {
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    const WORD ghost_colors[GHOST_COUNT] = { C_YELLOW, C_RED, C_CYAN, C_MAGENTA };
+    int gid = 0;
 
     for (int i = 0; i < MAP_ROWS; i++) {
-        for (int half = 0; half < CELL_H; half++) {
-            ui_gotoxy(hConsole, 0, 2 + i * CELL_H + half);
-            for (int j = 0; j < MAP_COLS; j++) {
-                char c = map->grid[i][j];
-                if (c == WALL) {
-                    SetConsoleTextAttribute(hConsole, C_WALL);
-                    printf("████");
-                } else if (c == DOT) {
-                    SetConsoleTextAttribute(hConsole, C_WHITE);
-                    printf(half == 0 ? "  ▄ " : "  ▀ ");
-                } else if (c == PACMAN) {
-                    SetConsoleTextAttribute(hConsole, C_YELLOW);
-                    printf("%s", pacman_sprite[pacman->dir][half]);
-                } else if (c == GHOST) {
-                    int gid = ghost_id[i][j];
-                    if (gid < 0) gid = 0;
-                    WORD gc = ghost_colors[gid % GHOST_COUNT];
-                    if (half == 0) {
-                        SetConsoleTextAttribute(hConsole, gc);
-                        printf(" ▄▄ ");
-                    } else {
-                        SetConsoleTextAttribute(hConsole, gc);
-                        printf("▀");
-                        SetConsoleTextAttribute(hConsole, C_WHITE);
-                        printf("◉◉");
-                        SetConsoleTextAttribute(hConsole, gc);
-                        printf("▀");
-                    }
-                } else {
-                    SetConsoleTextAttribute(hConsole, C_GRAY);
-                    printf("    ");
-                }
+        SetConsoleTextAttribute(h, C_WALL);
+        printf("|");
+        for (int j = 0; j < MAP_COLS; j++) {
+            char c = map->grid[i][j];
+            if (c == WALL) {
+                SetConsoleTextAttribute(h, C_WALL);
+                printf("  ");
+            } else if (c == DOT) {
+                SetConsoleTextAttribute(h, C_WHITE);
+                printf(" .");
+            } else if (c == PACMAN) {
+                SetConsoleTextAttribute(h, C_YELLOW);
+                printf(" C");
+            } else if (c == GHOST) {
+                SetConsoleTextAttribute(h, ghost_colors[gid % GHOST_COUNT]);
+                printf(" G");
+                gid++;
+            } else {
+                SetConsoleTextAttribute(h, C_GRAY);
+                printf("  ");
             }
         }
+        SetConsoleTextAttribute(h, C_WALL);
+        printf("|");
+        SetConsoleTextAttribute(h, C_GRAY);
+        printf("\n");
     }
-    SetConsoleTextAttribute(hConsole, C_GRAY);
-    fflush(stdout);
+
+    SetConsoleTextAttribute(h, C_GRAY);
 }
 
 void leaderboard_ui(LeaderboardEntry* lb, int n) {
@@ -672,11 +661,11 @@ void binarytree_print_with_color(BinaryTreeNode* node, int depth, int isLast, in
     (void)isLast;
     HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
     for (int i = 0; i < depth; i++) {
-        printf("| ");  // 改为竖线表示层级
+        printf("| ");
     }
     if (depth > 0) {
         SetConsoleTextAttribute(hConsole, FOREGROUND_BLUE | FOREGROUND_INTENSITY);
-        printf("|-");  // 统一使用|-连接
+        printf("|-");
     }
     if (isRoot) {
         SetConsoleTextAttribute(hConsole, FOREGROUND_BLUE | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
@@ -720,157 +709,186 @@ void binarytree_ui(BinaryTreeNode* root) {
     printf("%d\n", BinaryTree_leaf_count(root));
 }
 
-// 右侧面板：按缩进打印技能树
-static void binarytree_panel_at(BinaryTreeNode* node, int depth, HANDLE hConsole, int* y) {
-    if (!node) return;
-    ui_gotoxy(hConsole, PANEL_X + depth * 2, *y);
-    SetConsoleTextAttribute(hConsole, depth == 0 ? C_YELLOW : C_WHITE);
-    if (depth > 0) printf("|-");
-    printf("%s", node->name);
-    (*y)++;
-    binarytree_panel_at(node->left, depth + 1, hConsole, y);
-    binarytree_panel_at(node->right, depth + 1, hConsole, y);
-}
+// 读取玩家输入：_kbhit()/GetAsyncKeyState 双保险，支持 WASD 与方向键，按住可连续移动
+// 返回：0=无输入，1=有移动输入，-1=退出，2=重开
+static int read_input(Pacman* p, int* dr, int* dc) {
+    *dr = 0; *dc = 0;
+    int cmd = 0;
 
-// 右侧实时面板：得分、排行榜与技能树（参照样例布局）
-void side_panel_ui(Pacman* pacman, LeaderboardEntry* lb, int n,
-                   BinaryTreeNode* skillroot, int dots_left) {
-    HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
-    LeaderboardEntry sorted[5];
-    for (int i = 0; i < n; i++) sorted[i] = lb[i];
-    sort(sorted, n);
-
-    int y = 0;
-    ui_gotoxy(hConsole, PANEL_X, y++);
-    SetConsoleTextAttribute(hConsole, C_CYAN);
-    printf("Pac-Man Data Structure Edition");
-
-    ui_gotoxy(hConsole, PANEL_X, y++);
-    SetConsoleTextAttribute(hConsole, C_YELLOW);
-    printf("Score: %d", pacman->score);
-    ui_gotoxy(hConsole, PANEL_X, y++);
-    SetConsoleTextAttribute(hConsole, C_WHITE);
-    printf("Player: You    Lives: %d", pacman->lives);
-    ui_gotoxy(hConsole, PANEL_X, y++);
-    printf("Dots left: %d", dots_left);
-    y++;
-
-    ui_gotoxy(hConsole, PANEL_X, y++);
-    SetConsoleTextAttribute(hConsole, C_CYAN);
-    printf("Leaderboard");
-    for (int i = 0; i < n; i++) {
-        ui_gotoxy(hConsole, PANEL_X, y++);
-        SetConsoleTextAttribute(hConsole, i == 0 ? C_YELLOW : C_WHITE);
-        printf("%2d. %-10s %4d", i + 1, sorted[i].name, sorted[i].score);
+    while (_kbhit()) {
+        int key = _getch();
+        if (key == 0 || key == 224) {           // 方向键扩展码
+            int ext = _getch();
+            switch (ext) {
+                case 72: *dr = -1; p->dir = 2; break;  // 上
+                case 80: *dr =  1; p->dir = 3; break;  // 下
+                case 75: *dc = -1; p->dir = 1; break;  // 左
+                case 77: *dc =  1; p->dir = 0; break;  // 右
+                default: break;
+            }
+        } else if (key == 'q' || key == 'Q') {
+            cmd = -1;
+        } else if (key == 'r' || key == 'R') {
+            cmd = 2;
+        } else {
+            switch (key) {
+                case 'w': case 'W': *dr = -1; p->dir = 2; break;
+                case 's': case 'S': *dr =  1; p->dir = 3; break;
+                case 'a': case 'A': *dc = -1; p->dir = 1; break;
+                case 'd': case 'D': *dc =  1; p->dir = 0; break;
+                default: break;
+            }
+        }
     }
-    y++;
 
-    ui_gotoxy(hConsole, PANEL_X, y++);
-    SetConsoleTextAttribute(hConsole, C_CYAN);
-    printf("Skill Tree");
-    binarytree_panel_at(skillroot, 0, hConsole, &y);
-    y++;
-    ui_gotoxy(hConsole, PANEL_X, y++);
-    SetConsoleTextAttribute(hConsole, C_GREEN);
-    printf("Total Skills: %d", BinaryTree_count(skillroot));
-    ui_gotoxy(hConsole, PANEL_X, y++);
-    printf("Skills Level: %d", BinaryTree_depth(skillroot));
-    ui_gotoxy(hConsole, PANEL_X, y++);
-    printf("Real Powerful Skills: %d", BinaryTree_leaf_count(skillroot));
-    SetConsoleTextAttribute(hConsole, C_GRAY);
-    fflush(stdout);
-}
-
-// Windows版本的键盘输入检测
-int kbhit() {
-    return _kbhit();
+    if (*dr == 0 && *dc == 0 && cmd == 0) {
+        if ((GetAsyncKeyState('W') & 0x8000) || (GetAsyncKeyState(VK_UP) & 0x8000)) {
+            *dr = -1; p->dir = 2;
+        } else if ((GetAsyncKeyState('S') & 0x8000) || (GetAsyncKeyState(VK_DOWN) & 0x8000)) {
+            *dr =  1; p->dir = 3;
+        } else if ((GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState(VK_LEFT) & 0x8000)) {
+            *dc = -1; p->dir = 1;
+        } else if ((GetAsyncKeyState('D') & 0x8000) || (GetAsyncKeyState(VK_RIGHT) & 0x8000)) {
+            *dc =  1; p->dir = 0;
+        }
+    }
+    if (cmd != 0) return cmd;
+    return (*dr != 0 || *dc != 0) ? 1 : 0;
 }
 
 // ================== 主函数 ==================
-int main() {
-    // 设置控制台
+int main(int argc, char* argv[]) {
+    demo_mode = (argc > 1 && strcmp(argv[1], "--demo") == 0);
     setup_console();
 
-    Map map;
-    Pacman pacman;
-    Ghost ghosts[GHOST_COUNT];
     LeaderboardEntry lb[5] = { {"Alice", 120}, {"Bob", 200}, {"Carol", 150}, {"You", 0}, {"Test", 0} };
     char playerName[NAME_LEN] = "You";
+    BinaryTreeNode* skillroot = BinaryTree_sample();
+    int best_score = 0;
+    char restart_choice = 'R';
 
     srand(time(NULL));
-    map_init(&map);
-    pacman_init(&pacman, 10, 10);
-    ghost_init(&ghosts[0], 1, 2);
-    ghost_init(&ghosts[1], 1, 17);
-    ghost_init(&ghosts[2], 19, 2);
-    ghost_init(&ghosts[3], 19, 17);
 
-    int frame = 0;
-    int running = 1;
-    BinaryTreeNode* skillroot = BinaryTree_sample();
-    int ghost_id[MAP_ROWS][MAP_COLS];
+    while (restart_choice == 'R' || restart_choice == 'r') {
+        Map map;
+        Pacman pacman;
+        Ghost ghosts[GHOST_COUNT];
+        int frame = 0;
+        int running = 1;
+        int inp = 0;
 
-    system("cls");
-    while (running) {
-        // 清除上一帧的Pacman和Ghost，幽灵走过的豆子格子恢复豆子
-        for (int i = 0; i < MAP_ROWS; i++)
-            for (int j = 0; j < MAP_COLS; j++)
-                if (map.grid[i][j] == PACMAN || map.grid[i][j] == GHOST)
-                    map.grid[i][j] = (map.grid[i][j] == GHOST && map_has_dot(&map, i, j)) ? DOT : EMPTY;
+        map_init(&map);
+        pacman_init(&pacman, 10, 10);
+        ghost_init(&ghosts[0], 1, 2);
+        ghost_init(&ghosts[1], 1, 17);
+        ghost_init(&ghosts[2], 19, 2);
+        ghost_init(&ghosts[3], 19, 17);
+        game_started = 0;
 
-        pacman_draw(&pacman, &map);
-        for (int i = 0; i < GHOST_COUNT; i++)
-            ghost_draw(&ghosts[i], &map);
+        while (running) {
+            ui_gotoxy(GetStdHandle(STD_OUTPUT_HANDLE), 0, 0);  // 光标归位覆写，无闪烁无滚动
 
-        for (int i = 0; i < MAP_ROWS; i++)
-            for (int j = 0; j < MAP_COLS; j++)
-                ghost_id[i][j] = -1;
-        for (int i = 0; i < GHOST_COUNT; i++)
-            ghost_id[ghosts[i].row][ghosts[i].col] = i;
+            // 清除上一帧的Pacman和Ghost，幽灵走过的豆子格子恢复豆子
+            for (int i = 0; i < MAP_ROWS; i++)
+                for (int j = 0; j < MAP_COLS; j++)
+                    if (map.grid[i][j] == PACMAN || map.grid[i][j] == GHOST)
+                        map.grid[i][j] = (map.grid[i][j] == GHOST && map_has_dot(&map, i, j)) ? DOT : EMPTY;
 
-        ui_gotoxy(GetStdHandle(STD_OUTPUT_HANDLE), 0, 0);
-        map_draw(&map, &pacman, ghost_id);
-        side_panel_ui(&pacman, lb, 5, skillroot, map.dots.count);
+            pacman_draw(&pacman, &map);
+            for (int i = 0; i < GHOST_COUNT; i++)
+                ghost_draw(&ghosts[i], &map);
 
-        if (kbhit()) {
-            char key = _getch();
-            int dr = 0, dc = 0;
-            if (key == 'w' || key == 'W') { dr = -1; pacman.dir = 2; }
-            if (key == 's' || key == 'S') { dr = 1;  pacman.dir = 3; }
-            if (key == 'a' || key == 'A') { dc = -1; pacman.dir = 1; }
-            if (key == 'd' || key == 'D') { dc = 1;  pacman.dir = 0; }
-            int nr = pacman.row + dr, nc = pacman.col + dc;
-            if (nr >= 0 && nr < MAP_ROWS && nc >= 0 && nc < MAP_COLS && map.grid[nr][nc] != WALL) {
-                pacman.row = nr; pacman.col = nc;
-                if (map_eat_dot(&map, nr, nc)) pacman.score += 10;
+            HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+            SetConsoleTextAttribute(h, C_GRAY);
+            SetConsoleTextAttribute(h, C_YELLOW);
+            printf("Name: %s", playerName);
+            SetConsoleTextAttribute(h, C_WHITE);
+            printf("   Score: %-4d   Lives: %d   Dots left: %d",
+                   pacman.score, pacman.lives, map.dots.count);
+            SetConsoleTextAttribute(h, C_CYAN);
+            printf("   [WASD/Arrows]");
+            SetConsoleTextAttribute(h, C_GRAY);
+            printf("\n");
+            if (!game_started) {
+                SetConsoleTextAttribute(h, C_YELLOW);
+                printf(">>> Press W/A/S/D or Arrow keys to start <<<     ");
+            } else {
+                printf("[R] Restart   [Q] Quit                           ");
             }
-        }
+            SetConsoleTextAttribute(h, C_GRAY);
+            printf("\n");
+            map_draw(&map);
 
-        if (frame % 2 == 0) {
-            for (int i = 0; i < GHOST_COUNT; i++) {
-                ghost_move(&map, &ghosts[i], &pacman);
-                if (ghosts[i].row == pacman.row && ghosts[i].col == pacman.col) {
+            int dr = 0, dc = 0;
+            inp = read_input(&pacman, &dr, &dc);
+            // 演示模式：无手动输入时自动沿可走方向漫游
+            if (demo_mode && inp == 0 && frame % 3 == 0) {
+                const int ar[4] = {0, 1, 0, -1};
+                const int ac[4] = {1, 0, -1, 0};
+                const int adir[4] = {0, 3, 1, 2};
+                int base = (frame / 3) % 4;
+                for (int t = 0; t < 4; t++) {
+                    int k = (base + t) % 4;
+                    int nr = pacman.row + ar[k], nc = pacman.col + ac[k];
+                    if (nr >= 0 && nr < MAP_ROWS && nc >= 0 && nc < MAP_COLS &&
+                        map.grid[nr][nc] != WALL) {
+                        dr = ar[k]; dc = ac[k];
+                        pacman.dir = adir[k];
+                        inp = 1;
+                        break;
+                    }
+                }
+            }
+            if (inp == -1) { running = 0; restart_choice = 'Q'; break; }
+            if (inp == 2) { break; }  // 直接重开本局
+            if (inp == 1) {
+                game_started = 1;
+                int nr = pacman.row + dr, nc = pacman.col + dc;
+                if (nr >= 0 && nr < MAP_ROWS && nc >= 0 && nc < MAP_COLS && map.grid[nr][nc] != WALL) {
+                    pacman.row = nr; pacman.col = nc;
+                    if (map_eat_dot(&map, nr, nc)) pacman.score += 10;
+                }
+            }
+
+            // 幽灵在玩家开始操作后启动追踪，每 5 帧移动一步；被撞后幽灵回到角落避免连续扣血
+            if (game_started && frame % 5 == 0) {
+                int hit = 0;
+                for (int i = 0; i < GHOST_COUNT; i++) {
+                    ghost_move(&map, &ghosts[i], &pacman);
+                    if (ghosts[i].row == pacman.row && ghosts[i].col == pacman.col) hit = 1;
+                }
+                if (hit) {
                     pacman.lives--;
+                    ghost_init(&ghosts[0], 1, 2);
+                    ghost_init(&ghosts[1], 1, 17);
+                    ghost_init(&ghosts[2], 19, 2);
+                    ghost_init(&ghosts[3], 19, 17);
                     if (pacman.lives <= 0) running = 0;
                 }
             }
+
+            if (map.dots.count == 0) running = 0;
+            Sleep(90);  // Windows睡眠函数，单位为毫秒
+            frame++;
         }
 
-        if (map.dots.count == 0) running = 0;
-        Sleep(120);  // Windows睡眠函数，单位为毫秒
-        frame++;
+        if (restart_choice == 'Q' || restart_choice == 'q') break;
+        if (inp == 2) { LinkedList_free(&map.dots); continue; }
+
+        if (pacman.score > best_score) best_score = pacman.score;
+        printf("\nGame Over!\n");
+        lb[3].score = best_score;
+        leaderboard_ui(lb, 5);
+        binarytree_ui(skillroot);
+
+        SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), C_GREEN);
+        printf("\nPress [R] to play again, [Q] to quit: ");
+        while (_kbhit()) _getch();
+        restart_choice = (char)_getch();
+        LinkedList_free(&map.dots);
     }
 
-    (void)playerName;
-    ui_gotoxy(GetStdHandle(STD_OUTPUT_HANDLE), 0, 2 + MAP_ROWS * CELL_H + 1);
-    printf("\nGame Over!\n");
-    lb[3].score = pacman.score;
-    leaderboard_ui(lb, 5);
-    binarytree_ui(skillroot);
     BinaryTree_free(skillroot);
-    LinkedList_free(&map.dots);
-
-    // 恢复默认颜色并显示光标
     CONSOLE_CURSOR_INFO cursorInfo = {1, TRUE};
     SetConsoleCursorInfo(GetStdHandle(STD_OUTPUT_HANDLE), &cursorInfo);
     SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);

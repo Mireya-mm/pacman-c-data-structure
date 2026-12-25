@@ -30,6 +30,12 @@ if errorlevel 1 (
 )
 
 :run
-pacman.exe
+echo.
+echo  Controls : W/A/S/D or Arrow keys to move  (hold key to move continuously)
+echo             R = Restart   Q = Quit
+echo  Auto demo: pass --demo as argument to pacman.exe
+echo  NOTE: click inside the game window first so keyboard input reaches it.
+echo.
+pacman.exe %*
 echo.
 pause
