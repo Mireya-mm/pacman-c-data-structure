@@ -412,6 +412,7 @@ typedef struct {
     int row, col;
     int score;
     int lives;
+    int dir;  // 朝向：0右 1左 2上 3下，仅用于绘制吃豆人开口方向
 } Pacman;
 
 typedef struct {
@@ -485,7 +486,7 @@ int map_has_dot(Map* map, int row, int col) {
 }
 
 void pacman_init(Pacman* p, int row, int col) {
-    p->row = row; p->col = col; p->score = 0; p->lives = 3;
+    p->row = row; p->col = col; p->score = 0; p->lives = 3; p->dir = 0;
 }
 
 void ghost_init(Ghost* g, int row, int col) {
@@ -524,10 +525,36 @@ typedef struct _CONSOLE_FONT_INFOEX {
     WCHAR FaceName[LF_FACESIZE];
 } CONSOLE_FONT_INFOEX, *PCONSOLE_FONT_INFOEX;
 
+// 每个地图格在控制台中占 4 列 × 2 行，用来绘制更精致的豆子、吃豆人与幽灵
+#define CELL_W 4
+#define CELL_H 2
+#define PANEL_X (MAP_COLS * CELL_W + 5)  // 右侧面板起始列
+
+#define C_WHITE  (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
+#define C_GRAY   (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE)
+#define C_YELLOW (FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY)
+#define C_CYAN   (FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
+#define C_WALL   (BACKGROUND_BLUE | FOREGROUND_BLUE | FOREGROUND_INTENSITY)
+#define C_GREEN  (FOREGROUND_GREEN | FOREGROUND_INTENSITY)
+
+static void ui_gotoxy(HANDLE h, int x, int y) {
+    COORD pos;
+    pos.X = (SHORT)x;
+    pos.Y = (SHORT)y;
+    SetConsoleCursorPosition(h, pos);
+}
+
 // Windows控制台设置函数
 void setup_console() {
-    // 获取控制台句柄
     HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
+
+    SetConsoleOutputCP(CP_UTF8);       // 支持 Unicode 图形字符
+    system("mode con cols=124 lines=50");
+
+    CONSOLE_CURSOR_INFO cursorInfo;
+    cursorInfo.dwSize = 1;
+    cursorInfo.bVisible = FALSE;       // 隐藏闪烁光标
+    SetConsoleCursorInfo(hConsole, &cursorInfo);
 
     // 旧版MinGW链接库中缺少这两个API，通过GetProcAddress动态加载
     typedef BOOL (WINAPI *GetCurrentConsoleFontEx_t)(HANDLE, BOOL, PCONSOLE_FONT_INFOEX);
@@ -540,7 +567,6 @@ void setup_console() {
         (SetCurrentConsoleFontEx_t)GetProcAddress(hKernel32, "SetCurrentConsoleFontEx");
     if (!pGetCurrent || !pSetCurrent) return;
 
-    // 设置控制台字体
     CONSOLE_FONT_INFOEX fontInfo;
     fontInfo.cbSize = sizeof(fontInfo);
     pGetCurrent(hConsole, FALSE, &fontInfo);
@@ -549,50 +575,74 @@ void setup_console() {
     pSetCurrent(hConsole, FALSE, &fontInfo);
 }
 
-void map_draw(Map* map) {
-    int ghost_color_idx = 0;
+/**
+ * 绘制地图 + 顶部状态栏 + 食物/吃豆人/幽灵精灵。
+ * ghost_id[r][c] 记录该格幽灵编号（-1 表示无幽灵），用于给不同幽灵上不同颜色。
+ */
+void map_draw(Map* map, Pacman* pacman, int ghost_id[MAP_ROWS][MAP_COLS]) {
     HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
-    const WORD ghost_colors[] = {
-        FOREGROUND_RED | FOREGROUND_INTENSITY,                    // 红色
-        FOREGROUND_BLUE | FOREGROUND_INTENSITY,                   // 蓝色
-        FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY, // 黄色
-        FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY // 白色
+    const WORD ghost_colors[GHOST_COUNT] = {
+        C_YELLOW,                                   // 黄色幽灵
+        FOREGROUND_RED | FOREGROUND_INTENSITY,      // 红色幽灵
+        C_CYAN,                                     // 青色幽灵
+        FOREGROUND_RED | FOREGROUND_BLUE | FOREGROUND_INTENSITY // 粉色幽灵
+    };
+    // 4×2 像素风吃豆人：黄色圆形身体 + 三角形缺口（按移动方向开口）
+    const char* pacman_sprite[4][CELL_H] = {
+        {" ▄██", " ▀  "},  // 朝右
+        {"██▄ ", "  ▀ "},  // 朝左
+        {" ▄▄ ", " ▀  "},  // 朝上
+        {" ▄▄ ", "  ▀ "}   // 朝下
     };
 
+    // 顶部状态栏（与样例一致：You / Score / Lives / Dots left）
+    ui_gotoxy(hConsole, 0, 0);
+    SetConsoleTextAttribute(hConsole, C_YELLOW);
+    printf("You");
+    SetConsoleTextAttribute(hConsole, C_WHITE);
+    printf("     Score: %-4d     Lives: %d     Dots left: %d",
+           pacman->score, pacman->lives, map->dots.count);
+    SetConsoleTextAttribute(hConsole, C_CYAN);
+    printf("     [WASD Move]");
+
     for (int i = 0; i < MAP_ROWS; i++) {
-        for (int j = 0; j < MAP_COLS; j++) {
-            char c = map->grid[i][j];
-            if (c == WALL) {
-                SetConsoleTextAttribute(hConsole, FOREGROUND_BLUE | FOREGROUND_INTENSITY);
-                int up = (i > 0 && map->grid[i-1][j] == WALL);
-                int down = (i < MAP_ROWS-1 && map->grid[i+1][j] == WALL);
-                int left = (j > 0 && map->grid[i][j-1] == WALL);
-                int right = (j < MAP_COLS-1 && map->grid[i][j+1] == WALL);
-
-                if (up || down) printf("|");
-                else if (left || right) printf("-");
-                else printf("+");
-
-            } else if (c == DOT) {
-                SetConsoleTextAttribute(hConsole, FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE | FOREGROUND_INTENSITY);
-                printf(".");
-            } else if (c == PACMAN) {
-                SetConsoleTextAttribute(hConsole, FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
-                printf("C");  // 使用C代表Pacman
-            } else if (c == GHOST) {
-                SetConsoleTextAttribute(hConsole, ghost_colors[ghost_color_idx]);
-                printf("G");  // 使用G代表Ghost
-                ghost_color_idx = (ghost_color_idx + 1) % 4;
-            } else {
-                printf(" ");
+        for (int half = 0; half < CELL_H; half++) {
+            ui_gotoxy(hConsole, 0, 2 + i * CELL_H + half);
+            for (int j = 0; j < MAP_COLS; j++) {
+                char c = map->grid[i][j];
+                if (c == WALL) {
+                    SetConsoleTextAttribute(hConsole, C_WALL);
+                    printf("████");
+                } else if (c == DOT) {
+                    SetConsoleTextAttribute(hConsole, C_WHITE);
+                    printf(half == 0 ? "  ▄ " : "  ▀ ");
+                } else if (c == PACMAN) {
+                    SetConsoleTextAttribute(hConsole, C_YELLOW);
+                    printf("%s", pacman_sprite[pacman->dir][half]);
+                } else if (c == GHOST) {
+                    int gid = ghost_id[i][j];
+                    if (gid < 0) gid = 0;
+                    WORD gc = ghost_colors[gid % GHOST_COUNT];
+                    if (half == 0) {
+                        SetConsoleTextAttribute(hConsole, gc);
+                        printf(" ▄▄ ");
+                    } else {
+                        SetConsoleTextAttribute(hConsole, gc);
+                        printf("▀");
+                        SetConsoleTextAttribute(hConsole, C_WHITE);
+                        printf("◉◉");
+                        SetConsoleTextAttribute(hConsole, gc);
+                        printf("▀");
+                    }
+                } else {
+                    SetConsoleTextAttribute(hConsole, C_GRAY);
+                    printf("    ");
+                }
             }
         }
-        printf("\n");
-        ghost_color_idx = 0;
     }
-
-    SetConsoleTextAttribute(hConsole, FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-    printf("\nDots left: %d\n", map->dots.count);
+    SetConsoleTextAttribute(hConsole, C_GRAY);
+    fflush(stdout);
 }
 
 void leaderboard_ui(LeaderboardEntry* lb, int n) {
@@ -670,6 +720,67 @@ void binarytree_ui(BinaryTreeNode* root) {
     printf("%d\n", BinaryTree_leaf_count(root));
 }
 
+// 右侧面板：按缩进打印技能树
+static void binarytree_panel_at(BinaryTreeNode* node, int depth, HANDLE hConsole, int* y) {
+    if (!node) return;
+    ui_gotoxy(hConsole, PANEL_X + depth * 2, *y);
+    SetConsoleTextAttribute(hConsole, depth == 0 ? C_YELLOW : C_WHITE);
+    if (depth > 0) printf("|-");
+    printf("%s", node->name);
+    (*y)++;
+    binarytree_panel_at(node->left, depth + 1, hConsole, y);
+    binarytree_panel_at(node->right, depth + 1, hConsole, y);
+}
+
+// 右侧实时面板：得分、排行榜与技能树（参照样例布局）
+void side_panel_ui(Pacman* pacman, LeaderboardEntry* lb, int n,
+                   BinaryTreeNode* skillroot, int dots_left) {
+    HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
+    LeaderboardEntry sorted[5];
+    for (int i = 0; i < n; i++) sorted[i] = lb[i];
+    sort(sorted, n);
+
+    int y = 0;
+    ui_gotoxy(hConsole, PANEL_X, y++);
+    SetConsoleTextAttribute(hConsole, C_CYAN);
+    printf("Pac-Man Data Structure Edition");
+
+    ui_gotoxy(hConsole, PANEL_X, y++);
+    SetConsoleTextAttribute(hConsole, C_YELLOW);
+    printf("Score: %d", pacman->score);
+    ui_gotoxy(hConsole, PANEL_X, y++);
+    SetConsoleTextAttribute(hConsole, C_WHITE);
+    printf("Player: You    Lives: %d", pacman->lives);
+    ui_gotoxy(hConsole, PANEL_X, y++);
+    printf("Dots left: %d", dots_left);
+    y++;
+
+    ui_gotoxy(hConsole, PANEL_X, y++);
+    SetConsoleTextAttribute(hConsole, C_CYAN);
+    printf("Leaderboard");
+    for (int i = 0; i < n; i++) {
+        ui_gotoxy(hConsole, PANEL_X, y++);
+        SetConsoleTextAttribute(hConsole, i == 0 ? C_YELLOW : C_WHITE);
+        printf("%2d. %-10s %4d", i + 1, sorted[i].name, sorted[i].score);
+    }
+    y++;
+
+    ui_gotoxy(hConsole, PANEL_X, y++);
+    SetConsoleTextAttribute(hConsole, C_CYAN);
+    printf("Skill Tree");
+    binarytree_panel_at(skillroot, 0, hConsole, &y);
+    y++;
+    ui_gotoxy(hConsole, PANEL_X, y++);
+    SetConsoleTextAttribute(hConsole, C_GREEN);
+    printf("Total Skills: %d", BinaryTree_count(skillroot));
+    ui_gotoxy(hConsole, PANEL_X, y++);
+    printf("Skills Level: %d", BinaryTree_depth(skillroot));
+    ui_gotoxy(hConsole, PANEL_X, y++);
+    printf("Real Powerful Skills: %d", BinaryTree_leaf_count(skillroot));
+    SetConsoleTextAttribute(hConsole, C_GRAY);
+    fflush(stdout);
+}
+
 // Windows版本的键盘输入检测
 int kbhit() {
     return _kbhit();
@@ -696,10 +807,11 @@ int main() {
 
     int frame = 0;
     int running = 1;
+    BinaryTreeNode* skillroot = BinaryTree_sample();
+    int ghost_id[MAP_ROWS][MAP_COLS];
 
+    system("cls");
     while (running) {
-        system("cls");  // Windows清屏命令
-
         // 清除上一帧的Pacman和Ghost，幽灵走过的豆子格子恢复豆子
         for (int i = 0; i < MAP_ROWS; i++)
             for (int j = 0; j < MAP_COLS; j++)
@@ -710,17 +822,23 @@ int main() {
         for (int i = 0; i < GHOST_COUNT; i++)
             ghost_draw(&ghosts[i], &map);
 
-        map_draw(&map);
-        SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
-        printf("\nName: %s  Score: %d  Lives: %d\n", playerName, pacman.score, pacman.lives);
+        for (int i = 0; i < MAP_ROWS; i++)
+            for (int j = 0; j < MAP_COLS; j++)
+                ghost_id[i][j] = -1;
+        for (int i = 0; i < GHOST_COUNT; i++)
+            ghost_id[ghosts[i].row][ghosts[i].col] = i;
+
+        ui_gotoxy(GetStdHandle(STD_OUTPUT_HANDLE), 0, 0);
+        map_draw(&map, &pacman, ghost_id);
+        side_panel_ui(&pacman, lb, 5, skillroot, map.dots.count);
 
         if (kbhit()) {
             char key = _getch();
             int dr = 0, dc = 0;
-            if (key == 'w' || key == 'W') dr = -1;
-            if (key == 's' || key == 'S') dr = 1;
-            if (key == 'a' || key == 'A') dc = -1;
-            if (key == 'd' || key == 'D') dc = 1;
+            if (key == 'w' || key == 'W') { dr = -1; pacman.dir = 2; }
+            if (key == 's' || key == 'S') { dr = 1;  pacman.dir = 3; }
+            if (key == 'a' || key == 'A') { dc = -1; pacman.dir = 1; }
+            if (key == 'd' || key == 'D') { dc = 1;  pacman.dir = 0; }
             int nr = pacman.row + dr, nc = pacman.col + dc;
             if (nr >= 0 && nr < MAP_ROWS && nc >= 0 && nc < MAP_COLS && map.grid[nr][nc] != WALL) {
                 pacman.row = nr; pacman.col = nc;
@@ -743,15 +861,18 @@ int main() {
         frame++;
     }
 
+    (void)playerName;
+    ui_gotoxy(GetStdHandle(STD_OUTPUT_HANDLE), 0, 2 + MAP_ROWS * CELL_H + 1);
     printf("\nGame Over!\n");
     lb[3].score = pacman.score;
     leaderboard_ui(lb, 5);
-    BinaryTreeNode* skillroot = BinaryTree_sample();
     binarytree_ui(skillroot);
     BinaryTree_free(skillroot);
     LinkedList_free(&map.dots);
 
-    // 恢复默认颜色
+    // 恢复默认颜色并显示光标
+    CONSOLE_CURSOR_INFO cursorInfo = {1, TRUE};
+    SetConsoleCursorInfo(GetStdHandle(STD_OUTPUT_HANDLE), &cursorInfo);
     SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
     return 0;
 }
