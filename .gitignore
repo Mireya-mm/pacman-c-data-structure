@@ -5,3 +5,4 @@ pacman.exe
 run_output.txt
 
 *.miora
+.workbuddy/
